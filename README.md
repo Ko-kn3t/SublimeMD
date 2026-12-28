@@ -22,7 +22,19 @@ That's the whole list, on purpose.
 
 ## Install
 
-There is no download yet, so build it from source. It takes about a minute.
+### Download
+
+For Macs with Apple silicon.
+
+1. Download `SublimeMD-macos-arm64.zip` from the [latest release](https://github.com/Ko-kn3t/SublimeMD/releases/latest) and unzip it.
+2. Move `SublimeMD.app` to Applications and open it. macOS blocks it the first time, because the app isn't notarized by Apple.
+3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
+
+If you'd rather not run a binary from someone else, build it yourself.
+
+### Build from source
+
+This takes about a minute.
 
 1. Install Apple's Command Line Tools, if you don't have them:
 
@@ -72,7 +84,7 @@ open -a SublimeMD examples examples/demo.md
 - One folder is open at a time. `.git` and `.DS_Store` are hidden.
 - Very large Markdown files (around 1 MB) pause for about a second after each burst of typing.
 - The preview has no footnotes or maths.
-- The build is signed for the Mac that made it. Build it on each Mac rather than passing the app around, because macOS blocks downloaded apps that aren't notarized.
+- The app is signed ad hoc, not with an Apple Developer ID, so macOS warns about downloaded copies.
 
 ## Code
 
@@ -86,4 +98,4 @@ open -a SublimeMD examples examples/demo.md
 
 Run the tests with `cargo test`. [JOURNEY.md](JOURNEY.md) has the design decisions, the bugs found along the way and the lessons learned.
 
-Built with [objc2](https://github.com/madsmtm/objc2) and [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark). Not affiliated with Sublime Text.
+Built with [objc2](https://github.com/madsmtm/objc2) and [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark). Their licenses are in [THIRD-PARTY-LICENSES.txt](assets/THIRD-PARTY-LICENSES.txt). Not affiliated with Sublime Text.

@@ -8,7 +8,6 @@ mod sidebar;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject, Sel};
@@ -32,7 +31,8 @@ pub struct Doc {
     undo: Retained<NSUndoManager>,
     /// Text as last loaded or saved, to tell whether there are unsaved edits.
     saved: RefCell<Retained<NSString>>,
-    mtime: Cell<Option<SystemTime>>,
+    /// The file on disk as last loaded or saved.
+    stamp: Cell<Option<file::Stamp>>,
     crlf: Cell<bool>,
     dirty: Cell<bool>,
     /// Preview beside the editor.
@@ -60,12 +60,11 @@ impl Doc {
 
     /// Replaces the contents with what is on disk.
     fn load(&self, path: &Path) -> std::io::Result<()> {
-        let mtime = file::mtime(path);
-        let loaded = file::load(path)?;
+        let (loaded, stamp) = file::load(path)?;
         self.text.setString(&NSString::from_str(&loaded.text));
         self.undo.removeAllActions();
         *self.saved.borrow_mut() = self.text.string().copy();
-        self.mtime.set(mtime);
+        self.stamp.set(Some(stamp));
         self.crlf.set(loaded.crlf);
         self.dirty.set(false);
         Ok(())
@@ -495,7 +494,7 @@ impl App {
             text,
             undo: NSUndoManager::new(mtm),
             saved: RefCell::new(NSString::new()),
-            mtime: Cell::new(None),
+            stamp: Cell::new(None),
             crlf: Cell::new(false),
             dirty: Cell::new(false),
             preview: Cell::new(false),
@@ -640,8 +639,9 @@ impl App {
     /// Returns whether the file was written.
     fn save(&self, doc: &Rc<Doc>) -> bool {
         let Some(path) = doc.path() else { return self.save_as(doc) };
-        let changed = file::mtime(&path).is_some_and(|now| Some(now) != doc.mtime.get());
-        if changed
+        let now = file::stamp(&path);
+        if now.is_some()
+            && now != doc.stamp.get()
             && !self.ask(
                 &format!("“{}” was changed by another application.", file_name(&path)),
                 "Saving will replace those changes with yours.",
@@ -650,7 +650,7 @@ impl App {
         {
             return false;
         }
-        self.write(doc, &path)
+        self.write(doc, &path, now)
     }
 
     fn save_as(&self, doc: &Rc<Doc>) -> bool {
@@ -666,8 +666,20 @@ impl App {
             return false;
         }
         let Some(path) = panel.URL().and_then(|u| u.path()) else { return false };
-        let path = PathBuf::from(path.to_string());
-        let path = path.canonicalize().unwrap_or(path);
+        let chosen = PathBuf::from(path.to_string());
+        let path = file::resolve(&chosen);
+        // The panel asked about the link's name, not about the file it leads to. A link that
+        // leads nowhere is still a link after resolving, and `write` refuses it.
+        if chosen.is_symlink()
+            && !path.is_symlink()
+            && !self.ask(
+                &format!("“{}” is a link to another file.", file_name(&chosen)),
+                &format!("Saving will replace this file:\n{}", path.display()),
+                "Replace",
+            )
+        {
+            return false;
+        }
         if self.doc_at(&path).is_some_and(|other| !Rc::ptr_eq(&other, doc)) {
             self.warn(
                 &format!("“{}” is already open.", file_name(&path)),
@@ -675,32 +687,36 @@ impl App {
             );
             return false;
         }
-        self.write(doc, &path)
+        // The panel has already asked about replacing an existing file.
+        self.write(doc, &path, file::stamp(&path))
     }
 
-    fn write(&self, doc: &Rc<Doc>, path: &Path) -> bool {
+    /// Writes to a resolved path, replacing only the `expected` file.
+    fn write(&self, doc: &Rc<Doc>, path: &Path, expected: Option<file::Stamp>) -> bool {
         let contents = doc.text.string().copy();
         let text = contents.to_string();
         let result = if text.is_empty() && contents.length() > 0 {
             // Not representable as UTF-8. Never replace a file with nothing.
             Err(std::io::Error::other("The text could not be converted to UTF-8."))
         } else {
-            file::save(path, &text, doc.crlf.get())
+            file::save(path, &text, doc.crlf.get(), expected)
         };
-        if let Err(e) = result {
-            self.warn(&format!("Couldn’t save “{}”.", file_name(path)), &e.to_string());
-            return false;
-        }
+        let stamp = match result {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                let detail = format!("{e}\n\nYour text is still here. You can use Save As to keep it somewhere else.");
+                self.warn(&format!("Couldn’t save “{}”.", file_name(path)), &detail);
+                return false;
+            }
+        };
         doc.text.breakUndoCoalescing();
         *doc.saved.borrow_mut() = contents;
-        // The path may only have become resolvable now that the file exists.
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        doc.mtime.set(file::mtime(&path));
+        doc.stamp.set(Some(stamp));
         let was_markdown = doc.path().is_some_and(|p| file::is_markdown(&p));
-        if !was_markdown && file::is_markdown(&path) {
+        if !was_markdown && file::is_markdown(path) {
             doc.preview.set(true);
         }
-        *doc.path.borrow_mut() = Some(path);
+        *doc.path.borrow_mut() = Some(path.to_path_buf());
         doc.dirty.set(false);
         self.refresh_folder();
         if self.active().is_some_and(|a| Rc::ptr_eq(&a, doc)) {
@@ -756,8 +772,8 @@ impl App {
     fn sync_with_disk(&self) {
         for doc in self.docs() {
             let Some(path) = doc.path() else { continue };
-            let now = file::mtime(&path);
-            if now.is_none() || now == doc.mtime.get() || doc.dirty.get() {
+            let now = file::stamp(&path);
+            if now.is_none() || now == doc.stamp.get() || doc.dirty.get() {
                 continue;
             }
             let selection = NSText::selectedRange(&doc.text);
@@ -773,10 +789,7 @@ impl App {
     }
 
     fn follow_link(&self, link: &str) {
-        let lower = link.to_ascii_lowercase();
-        // Only web and mail links leave the app: a file: or custom-scheme link in
-        // someone else's document could otherwise launch things.
-        if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+        if markdown::is_web_link(link) {
             if let Some(url) = NSURL::URLWithString(&NSString::from_str(link)) {
                 NSWorkspace::sharedWorkspace().openURL(&url);
             }
@@ -874,8 +887,10 @@ impl App {
         let path = doc.path();
         let inset = view.textContainerInset().width + 5.0;
         let width = (view.bounds().size.width - inset * 2.0).max(100.0);
-        let rendered =
-            markdown::render(&doc.text.string().to_string(), path.as_deref().and_then(Path::parent), width);
+        // Images load by themselves, so only from places that are the user's own.
+        let folders: Vec<_> = self.root_path().into_iter().chain(std::env::home_dir()).collect();
+        let base = path.as_deref().and_then(Path::parent);
+        let rendered = markdown::render(&doc.text.string().to_string(), base, &folders, width);
         let Some(scroll) = view.enclosingScrollView() else { return };
         let mut position = scroll.contentView().bounds().origin;
         // Resizing keeps the first line at the top but scrolls the margin above it away.

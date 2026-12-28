@@ -1,18 +1,29 @@
-//! Renders Markdown to native styled text. No HTML, no web view: nothing in
-//! a document can run code or reach the network.
+//! Renders Markdown to native styled text. No HTML, no web view: nothing in a document
+//! can run code, and showing one never reaches the network.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::AnyThread;
 use objc2_app_kit::*;
 use objc2_foundation::*;
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use crate::file;
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+};
 
 const BODY: f64 = 14.0;
 const INDENT: f64 = 24.0;
 const LINE_BREAK: &str = "\u{2028}";
+/// Quotes and lists nested deeper than this are drawn at this depth. Every line keeps a
+/// list of the blocks around it, so without a limit memory use is quadratic.
+const MAX_DEPTH: usize = 20;
+const MAX_IMAGE: u64 = 64 << 20;
+// Limits on what is previewed. See `safe_options`.
+const MAX_PREVIEW: usize = 5 << 20;
+const MAX_CELLS: usize = 100_000;
+const MAX_STEPS: usize = 1_000_000_000;
 
 enum Container {
     Block(Retained<NSTextBlock>),
@@ -40,8 +51,11 @@ struct Table {
 struct Renderer<'a> {
     out: Retained<NSTextStorage>,
     base: Option<&'a Path>,
+    folders: &'a [PathBuf],
     width: f64,
     stack: Vec<Container>,
+    /// Open quotes and lists beyond `MAX_DEPTH`, which are not on the stack.
+    too_deep: usize,
     para: Para,
     loose: bool,
     /// Bullet or number waiting for the first text of its item.
@@ -63,17 +77,16 @@ struct Renderer<'a> {
     raw: Option<String>,
 }
 
-/// `base` is the folder relative image paths start from; `width` limits image size.
-pub fn render(src: &str, base: Option<&Path>, width: f64) -> Retained<NSTextStorage> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+/// `base` is the folder relative image paths start from. Images load only from there and
+/// from `folders`. `width` limits their size.
+pub fn render(src: &str, base: Option<&Path>, folders: &[PathBuf], width: f64) -> Retained<NSTextStorage> {
     let mut r = Renderer {
         out: NSTextStorage::new(),
         base,
+        folders,
         width,
         stack: Vec::new(),
+        too_deep: 0,
         para: Para::Body,
         loose: true,
         marker: None,
@@ -91,12 +104,85 @@ pub fn render(src: &str, base: Option<&Path>, width: f64) -> Retained<NSTextStor
         raw: None,
     };
     r.out.beginEditing();
-    for event in Parser::new_ext(src, options) {
-        r.event(event);
+    if let Some(options) = safe_options(src) {
+        let (yaml, body) = front_matter(src);
+        if let Some(yaml) = yaml {
+            r.start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle));
+            r.push(yaml);
+            r.end(TagEnd::MetadataBlock(MetadataBlockKind::YamlStyle));
+        }
+        for event in Parser::new_ext(body, options) {
+            r.event(event);
+        }
+    } else {
+        r.dim = true;
+        r.push("This document is too large or complex to preview.");
     }
     r.end_line();
     r.out.endEditing();
     r.out
+}
+
+/// Parser options for a document, or `None` if it could freeze the app.
+///
+/// For some input the parser needs time or memory far beyond the document's size, and it
+/// can't be interrupted. This estimates the worst case first, in one pass over the lines:
+/// - Short table rows are filled up to the width of the table, so 20 KB can become over
+///   a million cells. Beyond `MAX_CELLS`, tables are shown as plain text.
+/// - A link title is read again from its start for each of its lines.
+/// - Each line is compared with every quote and list that is open.
+fn safe_options(src: &str) -> Option<Options> {
+    if src.len() > MAX_PREVIEW {
+        return None;
+    }
+    let (mut lines, mut depth, mut steps) = (0, 0, 0);
+    let (mut paragraph, mut columns, mut cells) = (0, 0, 0);
+    // The parser also ends lines at a lone CR.
+    for line in src.split('\n').flat_map(|l| l.strip_suffix('\r').unwrap_or(l).split('\r')) {
+        lines += 1;
+        if line.trim_matches([' ', '\t']).is_empty() {
+            (paragraph, columns) = (0, 0);
+            continue;
+        }
+        // Adds up to the square of the number of lines.
+        paragraph += 1;
+        steps += 2 * paragraph;
+        // At most this many quotes and lists can start on the line.
+        let markers = line.bytes().take_while(|b| b" \t>+*-.)0123456789".contains(b)).count();
+        depth = depth.max(markers);
+        let pipes = line.bytes().filter(|&b| b == b'|').count();
+        // The row under a table's heading, which sets the number of columns.
+        if pipes > 0 && line.bytes().all(|b| b"|:- \t>+*.)0123456789".contains(&b)) {
+            columns = columns.max(pipes + 1);
+        }
+        if columns > 0 {
+            cells += columns.max(pipes);
+        }
+    }
+    if steps + 3 * depth * lines > MAX_STEPS {
+        return None;
+    }
+    let mut options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    options.set(Options::ENABLE_TABLES, cells <= MAX_CELLS);
+    Some(options)
+}
+
+/// Splits off YAML between `---` lines at the start. The parser's own support looks for it
+/// throughout the document, reading to the end each time it finds no closing line.
+fn front_matter(src: &str) -> (Option<&str>, &str) {
+    let mut lines = src.split_inclusive('\n');
+    let start = lines.next().filter(|l| l.trim_end() == "---").map_or(0, str::len);
+    let mut end = start;
+    for line in lines.take_while(|_| start > 0) {
+        if matches!(line.trim_end(), "---" | "...") && end > start {
+            return (Some(&src[start..end]), &src[end + line.len()..]);
+        }
+        if end == start && line.trim().is_empty() {
+            break;
+        }
+        end += line.len();
+    }
+    (None, src)
 }
 
 impl Renderer<'_> {
@@ -157,7 +243,7 @@ impl Renderer<'_> {
             }
             Tag::BlockQuote(_) => {
                 self.break_block();
-                self.stack.push(Container::Block(self.quote_block()));
+                self.open_container(|r| Container::Block(r.quote_block()));
                 self.quotes += 1;
             }
             Tag::CodeBlock(CodeBlockKind::Indented | CodeBlockKind::Fenced(_))
@@ -169,12 +255,14 @@ impl Renderer<'_> {
             Tag::List(first) => {
                 self.end_line();
                 self.flush_marker();
-                self.stack.push(Container::List(first));
+                self.open_container(|_| Container::List(first));
             }
             Tag::Item => {
                 self.end_line();
                 self.loose = false;
-                if let Some(Container::List(next)) = self.stack.last_mut() {
+                if self.too_deep > 0 {
+                    self.marker = Some("•".into());
+                } else if let Some(Container::List(next)) = self.stack.last_mut() {
                     self.marker = Some(match next {
                         Some(n) => {
                             *n += 1;
@@ -221,7 +309,7 @@ impl Renderer<'_> {
             }
             TagEnd::BlockQuote(_) => {
                 self.end_line();
-                self.stack.pop();
+                self.close_container();
                 self.quotes -= 1;
             }
             TagEnd::CodeBlock | TagEnd::MetadataBlock(_) => {
@@ -247,7 +335,7 @@ impl Renderer<'_> {
             }
             TagEnd::List(_) => {
                 self.end_line();
-                self.stack.pop();
+                self.close_container();
                 if !self.stack.iter().any(|c| matches!(c, Container::List(_))) {
                     self.loose = true;
                     self.widen_last_gap();
@@ -293,6 +381,22 @@ impl Renderer<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn open_container(&mut self, make: impl Fn(&Self) -> Container) {
+        if self.stack.len() < MAX_DEPTH {
+            self.stack.push(make(self));
+        } else {
+            self.too_deep += 1;
+        }
+    }
+
+    fn close_container(&mut self) {
+        if self.too_deep > 0 {
+            self.too_deep -= 1;
+        } else {
+            self.stack.pop();
         }
     }
 
@@ -380,7 +484,7 @@ impl Renderer<'_> {
             if self.strike > 0 {
                 d.insert(NSStrikethroughStyleAttributeName, &NSNumber::new_isize(1));
             }
-            if let Some(link) = self.links.last() {
+            if let Some(link) = self.links.last().filter(|l| is_web_link(l) || !has_scheme(l)) {
                 d.insert(NSLinkAttributeName, &NSString::from_str(link));
             }
         }
@@ -535,10 +639,8 @@ impl Renderer<'_> {
     }
 
     fn push_image(&mut self, dest: &str, alt: &str) {
-        let Some(image) = self.local_path(dest).and_then(|p| {
-            NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&p.to_string_lossy()))
-        }) else {
-            // Remote or missing: show the alt text, linked to the image.
+        let Some(image) = self.load_image(dest) else {
+            // Remote, missing or not allowed: show the alt text, linked to the image.
             let label = if alt.is_empty() { dest } else { alt };
             let linked = !self.links.is_empty();
             if !linked {
@@ -570,8 +672,18 @@ impl Renderer<'_> {
         }
     }
 
-    fn local_path(&self, dest: &str) -> Option<PathBuf> {
-        local_path(dest, self.base)
+    /// Loads an image from an allowed folder. The path is checked as text, before anything
+    /// touches it, because looking up a path such as `/net/host` can contact that host.
+    /// Reading refuses symlinks, which could lead to the same place.
+    fn load_image(&self, dest: &str) -> Option<Retained<NSImage>> {
+        let path = without_dots(&local_path(dest, self.base)?);
+        let mut allowed = self.base.into_iter().chain(self.folders.iter().map(PathBuf::as_path));
+        // A folder without a parent is the whole disk.
+        if !allowed.any(|f| f.parent().is_some() && path.starts_with(f)) {
+            return None;
+        }
+        let (bytes, _) = file::read(&path, MAX_IMAGE).ok()?;
+        NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes))
     }
 }
 
@@ -589,7 +701,30 @@ pub fn local_path(dest: &str, base: Option<&Path>) -> Option<PathBuf> {
     if path.is_absolute() { Some(path.to_path_buf()) } else { Some(base?.join(path)) }
 }
 
+/// Removes `.` and `..` from an absolute path without looking at the disk.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+/// The only links that may leave the app: a file: or custom-scheme link in someone else's
+/// document could otherwise launch things.
+pub fn is_web_link(link: &str) -> bool {
+    let lower = link.to_ascii_lowercase();
+    ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s))
+}
+
 fn has_scheme(s: &str) -> bool {
+    let s = s.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
     s.split_once(':').is_some_and(|(scheme, _)| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
@@ -619,11 +754,11 @@ mod tests {
     use super::*;
 
     fn text(src: &str) -> String {
-        render(src, None, 500.0).string().to_string()
+        render(src, None, &[], 500.0).string().to_string()
     }
 
     fn attr<T: objc2::DowncastTarget>(src: &str, needle: &str, name: &NSString) -> Option<Retained<T>> {
-        let s = render(src, None, 500.0);
+        let s = render(src, None, &[], 500.0);
         let at = s.string().rangeOfString(&NSString::from_str(needle)).location;
         unsafe { s.attribute_atIndex_effectiveRange(name, at, std::ptr::null_mut()) }?.downcast().ok()
     }
@@ -663,7 +798,109 @@ mod tests {
     #[test]
     fn unbalanced_or_odd_input_does_not_panic() {
         for s in ["> - ```\n> x", "| a |\n|---|\n| b | c | d |", "![](", "- > # x\n  1. y", "***", "[a]: b", "<div>\n- x"] {
-            render(s, None, 500.0);
+            render(s, None, &[], 500.0);
+        }
+    }
+
+    #[test]
+    fn images_load_only_from_allowed_folders() {
+        const ATTACHMENT: &str = "\u{fffc}";
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("smd-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let png = include_bytes!("../examples/logo.png");
+        for p in ["docs/in.png", "up.png"] {
+            std::fs::write(dir.join(p), png).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("up.png"), dir.join("docs/link.png")).unwrap();
+        let docs = dir.join("docs");
+        let shown = |dest: &str, folders: &[PathBuf]| {
+            render(&format!("![alt]({dest})"), Some(&docs), folders, 500.0).string().to_string().contains(ATTACHMENT)
+        };
+        assert!(shown("in.png", &[]));
+        assert!(shown("./x/../in.png", &[]));
+        assert!(!shown("../up.png", &[]));
+        assert!(shown("../up.png", &[dir.clone()]));
+        assert!(shown(dir.join("up.png").to_str().unwrap(), &[dir.clone()]));
+        assert!(!shown("link.png", &[dir.clone()]), "links are not followed");
+        assert!(!shown("../up.png", &["/".into()]), "the whole disk is not a folder to allow");
+        for bad in ["/net/host/x.png", "../../../../../../../../net/host/x.png", "/dev/zero", "%00", "in.png%00"] {
+            assert!(!shown(bad, &[dir.clone()]), "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each of these froze the app or used gigabytes of memory.
+    #[test]
+    fn hostile_documents_do_not_freeze_the_preview() {
+        let table = "|a".repeat(512) + "|\n" + &"|-".repeat(512) + "|\n" + &"|a|\n".repeat(510) + "\n";
+        let quoted = table.lines().map(|l| format!("> {l}\n")).collect::<String>() + "\n";
+        let cases = [
+            ("metadata", "---\t\n".repeat(50_000)),
+            ("metadata at start", "---\nx\n".to_string() + &"---\t\nx\n\n".repeat(20_000)),
+            ("title", "[a](b \"\n".to_string() + &"x\n".repeat(200_000) + "\")"),
+            ("title, CR", "[a](b \"\r".to_string() + &"x\r".repeat(200_000) + "\")"),
+            ("quotes", ">".repeat(200_000) + "a\n" + &"a\n\n".repeat(100_000)),
+            ("lists", "+ ".repeat(100_000) + "```\n" + &"\n".repeat(200_000)),
+            ("tables", table.repeat(20)),
+            ("tables, CRLF", table.repeat(20).replace('\n', "\r\n")),
+            ("quoted tables", quoted.repeat(20)),
+            ("huge", "word\n\n".repeat(1_000_000)),
+        ];
+        for (name, src) in cases {
+            let start = std::time::Instant::now();
+            let length = render(&src, None, &[], 500.0).length();
+            assert!(length <= 2 * src.len(), "{name}: {length} characters from {}", src.len());
+            assert!(start.elapsed().as_secs() < 15, "{name} took {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn ordinary_large_documents_keep_their_preview() {
+        let tables = Options::ENABLE_TABLES;
+        let has = |src: &str| safe_options(src).map(|o| o.contains(tables));
+        assert_eq!(has(&"Some *text* with a [link](x.md).\n\n".repeat(60_000)), Some(true));
+        assert_eq!(has(&"- an item\n    - a nested item\n".repeat(8_000)), Some(true));
+        assert_eq!(has(&("|a|b|c|d|\n|-|-|-|-|\n".to_string() + &"|1|2|3|4|\n".repeat(10_000))), Some(true));
+        assert_eq!(has(&"fn main() {\n                    let x = 1;\n}\n".repeat(8_000)), Some(true));
+    }
+
+    #[test]
+    fn front_matter_only_at_the_start() {
+        assert_eq!(front_matter("---\na: 1\n---\n# H"), (Some("a: 1\n"), "# H"));
+        assert_eq!(front_matter("---\r\na: 1\r\n...\r\nx"), (Some("a: 1\r\n"), "x"));
+        for none in ["", "---", "---\n", "---\n---\n", "---\n\na\n---\n", "---\na: 1\n", "x\n---\na\n---\n"] {
+            assert_eq!(front_matter(none), (None, none));
+        }
+    }
+
+    #[test]
+    fn only_safe_links_can_be_opened() {
+        let linked = |dest: &str| {
+            let s = render(&format!("[x](<{dest}>)"), None, &[], 500.0);
+            unsafe { s.attribute_atIndex_effectiveRange(NSLinkAttributeName, 0, std::ptr::null_mut()) }.is_some()
+        };
+        for ok in ["https://a.b", "HTTP://a.b", "mailto:a@b", "notes.md", "../a%20b.md", "#part"] {
+            assert!(linked(ok), "{ok}");
+        }
+        for bad in ["file:///System/Applications/Calculator.app", "smb://host/x", "x-app:run", " file:///x"] {
+            assert!(!linked(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_bounded() {
+        for (pattern, depth) in [("> - ", 25_000), ("> ", 50_000), ("- ", 50_000), ("1. > ", 20_000)] {
+            let start = std::time::Instant::now();
+            let s = render(&(pattern.repeat(depth) + "end\n\nafter"), None, &[], 500.0);
+            assert!(s.string().to_string().ends_with("end\nafter\n"), "{pattern}");
+            assert!(start.elapsed().as_secs() < 20, "{pattern} took {:?}", start.elapsed());
+            let style = |at| unsafe {
+                s.attribute_atIndex_effectiveRange(NSParagraphStyleAttributeName, at, std::ptr::null_mut())
+                    .unwrap().downcast::<NSParagraphStyle>().unwrap()
+            };
+            assert!(style(s.length() - 9).textBlocks().len() <= MAX_DEPTH);
+            assert_eq!(style(s.length() - 2).textBlocks().len(), 0, "nesting is closed again");
         }
     }
 

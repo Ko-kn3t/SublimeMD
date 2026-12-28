@@ -102,7 +102,9 @@ fn same(a: &Kind, b: &Kind) -> bool {
     }
 }
 
-/// Folder contents: folders first, then files, each alphabetical.
+/// Folder contents: folders first, then files, each alphabetical. A symlink counts as a
+/// file and is only followed when clicked: just looking at its target could make macOS
+/// connect to a server that whoever made the folder chose.
 fn list(dir: &Path) -> Vec<Kind> {
     let mut entries: Vec<(bool, String, PathBuf)> = fs::read_dir(dir)
         .into_iter()
@@ -111,7 +113,8 @@ fn list(dir: &Path) -> Vec<Kind> {
         .filter(|e| e.file_name() != ".git" && e.file_name() != ".DS_Store")
         .map(|e| {
             let path = e.path();
-            (!path.is_dir(), e.file_name().to_string_lossy().to_lowercase(), path)
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            (!is_dir, e.file_name().to_string_lossy().to_lowercase(), path)
         })
         .collect();
     entries.sort();
@@ -144,9 +147,10 @@ mod tests {
         fs::create_dir_all(dir.join(".git")).unwrap();
         fs::write(dir.join("b.md"), "").unwrap();
         fs::write(dir.join("A.txt"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("zsub"), dir.join("link")).unwrap();
 
         let root = Node::new(Kind::Root(dir.clone()));
-        assert_eq!(names(&root), ["zsub/", "A.txt", "b.md"]);
+        assert_eq!(names(&root), ["zsub/", "A.txt", "b.md", "link"]);
         let sub = root.children()[0].clone();
         assert_eq!(names(&sub), ["inner/"]);
 
@@ -154,7 +158,7 @@ mod tests {
         fs::remove_file(dir.join("A.txt")).unwrap();
         let mut old = Vec::new();
         root.rescan(&mut old);
-        assert_eq!(names(&root), ["zsub/", "b.md"]);
+        assert_eq!(names(&root), ["zsub/", "b.md", "link"]);
         assert!(std::ptr::eq(&*root.children()[0], &*sub), "folder node must be reused");
         assert_eq!(names(&sub), ["inner/", "new.md"]);
         fs::remove_dir_all(&dir).unwrap();

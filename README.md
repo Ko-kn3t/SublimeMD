@@ -15,8 +15,8 @@
 - **Drag and drop.** Drop files or a folder on the window to open them. Drag items in the folder tree to move them.
 - **Live Markdown preview.** Headings, lists, task lists, tables, code blocks, quotes, links and local images, updated as you type. Click the eye to read the rendered document at full width, and the pencil to go back. Markdown files you open next start in the mode you last chose.
 - **Looks like macOS.** Real system controls that follow your light or dark setting.
-- **Safe with untrusted Markdown.** HTML is shown as text and never run, remote images are not fetched, and only `http`, `https` and `mailto` links leave the app.
-- **Careful with your files.** Line endings, permissions and symlinks survive a save, and you are asked before anything is lost.
+- **Safe with untrusted Markdown.** HTML is shown as text and never run, and only `http`, `https` and `mailto` links leave the app. Images load only from the document's folder, the open folder and your home folder, never from the network. Documents built to freeze the preview are detected.
+- **Careful with your files.** Line endings and permissions survive a save, and you are asked before anything is lost. Saves and moves never follow a symlink that was swapped in behind your back.
 
 That's the whole list, on purpose.
 
@@ -82,7 +82,10 @@ open -a SublimeMD examples examples/demo.md
 - Moving an item never overwrites: if the name is taken, nothing moves. Open files follow the move, unsaved edits included. There is no undo for a move, so drag it back instead.
 - Files dropped from other apps are only opened, never moved. Dragging out of the sidebar gives the other app a copy.
 - One folder is open at a time. `.git` and `.DS_Store` are hidden.
-- Very large Markdown files (around 1 MB) pause for about a second after each burst of typing.
+- Very large Markdown files (around 1 MB) pause for about a second after each burst of typing. Above 5 MB there is no preview.
+- Text files over 256 MB don't open.
+- A symlinked folder is listed as a file. Clicking it opens the real folder in the sidebar.
+- Images reached through a symlink are not shown.
 - The preview has no footnotes or maths.
 - The app is signed ad hoc, not with an Apple Developer ID, so macOS warns about downloaded copies.
 

@@ -2,8 +2,10 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use objc2_foundation::{NSFileManager, NSString};
 
 /// A file as loaded: `\n` line endings in memory, with the original style remembered.
 #[derive(Debug, PartialEq)]
@@ -47,6 +49,20 @@ pub fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Moves a file or folder. Fails, changing nothing, if `to` already exists.
+pub fn move_item(from: &Path, to: &Path) -> Result<(), String> {
+    let text = |p: &Path| NSString::from_str(&p.to_string_lossy());
+    NSFileManager::defaultManager()
+        .moveItemAtPath_toPath_error(&text(from), &text(to))
+        .map_err(|e| e.localizedDescription().to_string())
+}
+
+/// Where `path` ends up when `from` moves to `to`, if that affects it.
+pub fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+}
+
 pub fn is_markdown(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd" | "mdx")
@@ -79,6 +95,30 @@ mod tests {
     #[test]
     fn binary_is_refused() {
         assert!(decode(vec![0xff, 0xfe, 0x00]).is_err());
+    }
+
+    #[test]
+    fn moving_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("smd-move-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.md"), "mine").unwrap();
+        fs::write(dir.join("sub/a.md"), "theirs").unwrap();
+        assert!(move_item(&dir.join("a.md"), &dir.join("sub/a.md")).is_err());
+        assert_eq!(fs::read(dir.join("a.md")).unwrap(), b"mine");
+        assert_eq!(fs::read(dir.join("sub/a.md")).unwrap(), b"theirs");
+        fs::remove_file(dir.join("sub/a.md")).unwrap();
+        move_item(&dir.join("a.md"), &dir.join("sub/a.md")).unwrap();
+        assert!(!dir.join("a.md").exists());
+        assert_eq!(fs::read(dir.join("sub/a.md")).unwrap(), b"mine");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paths_follow_a_move() {
+        let m = |p: &str| moved(Path::new(p), Path::new("/r/a"), Path::new("/r/b/a"));
+        assert_eq!(m("/r/a").unwrap().as_os_str(), "/r/b/a");
+        assert_eq!(m("/r/a/x.md"), Some("/r/b/a/x.md".into()));
+        assert_eq!(m("/r/abc.md"), None);
     }
 
     #[test]

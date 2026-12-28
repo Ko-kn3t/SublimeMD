@@ -12,7 +12,8 @@
 ## Features
 
 - **Files and folders.** Open files are listed at the top of the sidebar, with your folder tree below.
-- **Live Markdown preview.** Headings, lists, task lists, tables, code blocks, quotes, links and local images, updated as you type.
+- **Drag and drop.** Drop files or a folder on the window to open them. Drag items in the folder tree to move them.
+- **Live Markdown preview.** Headings, lists, task lists, tables, code blocks, quotes, links and local images, updated as you type. Click the eye to read the rendered document at full width, and the pencil to go back.
 - **Looks like macOS.** Real system controls that follow your light or dark setting.
 - **Safe with untrusted Markdown.** HTML is shown as text and never run, remote images are not fetched, and only `http`, `https` and `mailto` links leave the app.
 - **Careful with your files.** Line endings, permissions and symlinks survive a save, and you are asked before anything is lost.
@@ -58,13 +59,16 @@ open -a SublimeMD examples examples/demo.md
 | Save | ⌘S |
 | Save As | ⇧⌘S |
 | Close file | ⌘W |
-| Toggle preview | ⇧⌘P |
+| Toggle full preview (the eye) | ⌥⌘P |
+| Toggle side preview | ⇧⌘P |
 | Toggle sidebar | ⌃⌘S |
 
 ## Good to know
 
 - Only UTF-8 text files open. Anything else is refused rather than risk damaging it.
 - Files changed by another program reload when you return to the app. If you also have unsaved edits, saving asks before replacing.
+- Moving an item never overwrites: if the name is taken, nothing moves. Open files follow the move, unsaved edits included. There is no undo for a move, so drag it back instead.
+- Files dropped from other apps are only opened, never moved. Dragging out of the sidebar gives the other app a copy.
 - One folder is open at a time. `.git` and `.DS_Store` are hidden.
 - Very large Markdown files (around 1 MB) pause for about a second after each burst of typing.
 - The preview has no footnotes or maths.
@@ -77,6 +81,7 @@ open -a SublimeMD examples examples/demo.md
 | [`src/main.rs`](src/main.rs) | App, window, menus, open and save |
 | [`src/markdown.rs`](src/markdown.rs) | Markdown to native styled text |
 | [`src/sidebar.rs`](src/sidebar.rs) | Folder tree |
+| [`src/dragdrop.rs`](src/dragdrop.rs) | Dropping files on the window |
 | [`src/file.rs`](src/file.rs) | Reading and writing files |
 
 Run the tests with `cargo test`. [JOURNEY.md](JOURNEY.md) has the design decisions, the bugs found along the way and the lessons learned.

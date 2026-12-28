@@ -54,6 +54,14 @@ impl Node {
         }
     }
 
+    /// Where a file or folder in the tree is on disk.
+    pub fn path(&self) -> Option<&Path> {
+        match self.kind() {
+            Kind::File(p) => Some(p),
+            _ => self.dir(),
+        }
+    }
+
     pub fn is_dir(&self) -> bool {
         self.dir().is_some()
     }

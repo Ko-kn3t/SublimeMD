@@ -1,5 +1,6 @@
 //! SublimeMD: a small native macOS text editor with a Markdown preview.
 
+mod dragdrop;
 mod file;
 mod markdown;
 mod sidebar;
@@ -32,7 +33,10 @@ pub struct Doc {
     mtime: Cell<Option<SystemTime>>,
     crlf: Cell<bool>,
     dirty: Cell<bool>,
+    /// Preview beside the editor.
     preview: Cell<bool>,
+    /// Preview instead of the editor.
+    reading: Cell<bool>,
 }
 
 impl Doc {
@@ -71,6 +75,7 @@ struct Ui {
     split: Retained<NSSplitViewController>,
     outline: Retained<NSOutlineView>,
     editor: Retained<NSView>,
+    editor_item: Retained<NSSplitViewItem>,
     preview_item: Retained<NSSplitViewItem>,
     preview: Retained<NSTextView>,
 }
@@ -84,6 +89,12 @@ struct Ivars {
     root: RefCell<Option<Retained<Node>>>,
     preview_width: Cell<f64>,
     preview_text: RefCell<Option<Retained<NSTextStorage>>>,
+}
+
+/// What letting go of a drag over the sidebar would do.
+enum Drop {
+    Open(Retained<NSArray<NSURL>>),
+    Move { from: PathBuf, target: Retained<Node> },
 }
 
 define_class!(
@@ -189,6 +200,40 @@ define_class!(
         fn is_expandable(&self, _: &NSOutlineView, item: &AnyObject) -> bool {
             item.downcast_ref::<Node>().is_some_and(|n| n.is_group() || n.is_dir())
         }
+
+        /// Files and folders in the tree can be dragged. Section headers can't.
+        #[unsafe(method_id(outlineView:pasteboardWriterForItem:))]
+        fn dragged_item(&self, _: &NSOutlineView, item: &AnyObject) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
+            item.downcast_ref::<Node>().and_then(|node| match node.kind() {
+                Kind::Dir(path) | Kind::File(path) => Some(ProtocolObject::from_retained(file_url(path))),
+                _ => None,
+            })
+        }
+
+        #[unsafe(method(outlineView:validateDrop:proposedItem:proposedChildIndex:))]
+        fn validate_drop(&self, outline: &NSOutlineView, info: &ProtocolObject<dyn NSDraggingInfo>, item: Option<&AnyObject>, _: NSInteger) -> NSDragOperation {
+            let on_item = NSOutlineViewDropOnItemIndex as NSInteger;
+            if dragdrop::blocked(self.mtm()) {
+                return NSDragOperation::None;
+            }
+            match self.planned_drop(info, item) {
+                Some(Drop::Open(_)) => {
+                    unsafe { outline.setDropItem_dropChildIndex(None, on_item) };
+                    dragdrop::open_operation(info)
+                }
+                Some(Drop::Move { target, .. }) => {
+                    // Highlight the folder the item would land in.
+                    unsafe { outline.setDropItem_dropChildIndex(Some(&target), on_item) };
+                    info.draggingSourceOperationMask() & NSDragOperation::Move
+                }
+                None => NSDragOperation::None,
+            }
+        }
+
+        #[unsafe(method(outlineView:acceptDrop:item:childIndex:))]
+        fn accept_drop(&self, _: &NSOutlineView, info: &ProtocolObject<dyn NSDraggingInfo>, item: Option<&AnyObject>, _: NSInteger) -> bool {
+            self.start_drop(self.planned_drop(info, item))
+        }
     }
 
     unsafe impl NSControlTextEditingDelegate for App {}
@@ -231,7 +276,7 @@ define_class!(
         /// Shortcuts must not act on documents behind an open dialog.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, _: &NSMenuItem) -> bool {
-            NSApplication::sharedApplication(self.mtm()).modalWindow().is_none()
+            !dragdrop::blocked(self.mtm())
         }
     }
 
@@ -278,8 +323,37 @@ define_class!(
         #[unsafe(method(togglePreview:))]
         fn on_toggle_preview(&self, _: Option<&AnyObject>) {
             if let Some(doc) = self.active() {
-                doc.preview.set(!doc.preview.get());
+                // From the full preview, this brings the editor back beside it.
+                doc.preview.set(doc.reading.replace(false) || !doc.preview.get());
                 self.show_preview(&doc);
+                self.focus(&doc);
+            }
+        }
+
+        #[unsafe(method(toggleReading:))]
+        fn on_toggle_reading(&self, _: Option<&AnyObject>) {
+            if let Some(doc) = self.active() {
+                doc.reading.set(!doc.reading.get());
+                self.show_preview(&doc);
+                self.focus(&doc);
+            }
+        }
+
+        #[unsafe(method(openDropped:))]
+        fn on_open_dropped(&self, urls: &NSArray<NSURL>) {
+            #[allow(deprecated)] // Its replacement needs macOS 14.
+            NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+            for path in urls.iter().filter_map(|u| u.path()) {
+                self.open_path(Path::new(&path.to_string()));
+            }
+        }
+
+        /// Takes the item to move and the folder to put it in.
+        #[unsafe(method(moveDropped:))]
+        fn on_move_dropped(&self, urls: &NSArray<NSURL>) {
+            let paths: Vec<_> = urls.iter().filter_map(|u| u.path()).map(|p| PathBuf::from(p.to_string())).collect();
+            if let [from, dir] = &paths[..] {
+                self.move_item(from, dir);
             }
         }
 
@@ -419,6 +493,7 @@ impl App {
             crlf: Cell::new(false),
             dirty: Cell::new(false),
             preview: Cell::new(false),
+            reading: Cell::new(false),
         });
         let _ = doc.node.set(Node::new(Kind::Doc(Rc::downgrade(&doc))));
         doc
@@ -469,6 +544,83 @@ impl App {
         self.reload_sidebar();
         unsafe { self.ui().outline.expandItem(Some(&root)) };
         self.select_active();
+    }
+
+    /// Items dragged within the tree move. Anything from outside opens, and so does a
+    /// tree item dropped on the list of open files.
+    fn planned_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>, item: Option<&AnyObject>) -> Option<Drop> {
+        let outline = &self.ui().outline;
+        let urls = dragdrop::files(info)?;
+        let internal = info.draggingSource().is_some_and(|s| std::ptr::addr_eq(&*s, &**outline));
+        if !internal {
+            return Some(Drop::Open(urls));
+        }
+        let target = match item.and_then(|i| i.downcast_ref::<Node>()) {
+            None => self.root()?,
+            Some(node) => match node.kind() {
+                Kind::OpenFiles | Kind::Doc(_) => return Some(Drop::Open(urls)),
+                Kind::Root(_) | Kind::Dir(_) => node.retain(),
+                Kind::File(_) => unsafe { outline.parentForItem(item) }?.downcast().ok()?,
+            },
+        };
+        let from = PathBuf::from(urls.firstObject()?.path()?.to_string());
+        let dir = target.path()?;
+        // Not where it already is, and not a folder into itself.
+        let useful = from.parent() != Some(dir) && !dir.starts_with(&from);
+        useful.then_some(Drop::Move { from, target })
+    }
+
+    fn start_drop(&self, drop: Option<Drop>) -> bool {
+        let (action, urls) = match drop {
+            Some(Drop::Open(urls)) => (sel!(openDropped:), urls),
+            Some(Drop::Move { from, target }) => {
+                let Some(dir) = target.path() else { return false };
+                (sel!(moveDropped:), NSArray::from_retained_slice(&[file_url(&from), file_url(dir)]))
+            }
+            None => return false,
+        };
+        // Later, so that an alert can't hold up the drag.
+        let _: () = unsafe { msg_send![self, performSelector: action, withObject: &*urls, afterDelay: 0.0f64] };
+        true
+    }
+
+    /// Moves a file or folder on disk. Open documents follow, unsaved edits included.
+    fn move_item(&self, from: &Path, dir: &Path) {
+        let Some(name) = from.file_name() else { return };
+        // Documents hold resolved paths, so compare with those. A symlink that moves
+        // leaves its target, and any document open on it, where they were.
+        let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let old = from.parent().map(resolve).unwrap_or_default().join(name);
+        let to = dir.join(name);
+        if let Err(e) = file::move_item(from, &to) {
+            self.warn(&format!("Couldn’t move “{}”.", file_name(from)), &e);
+            return;
+        }
+        let new = resolve(dir).join(name);
+        for doc in self.docs() {
+            if let Some(path) = doc.path().and_then(|p| file::moved(&p, &old, &new)) {
+                *doc.path.borrow_mut() = Some(path);
+            }
+        }
+        if let Some(doc) = self.active() {
+            self.update_title(&doc);
+            self.render_preview(&doc); // Relative images may resolve differently.
+        }
+        self.refresh_folder();
+        self.reveal(&to);
+    }
+
+    /// Expands the tree down to a path and selects it.
+    fn reveal(&self, path: &Path) {
+        let mut node = self.root();
+        while let Some(current) = node {
+            if current.path() == Some(path) {
+                self.select(&current);
+                return;
+            }
+            unsafe { self.ui().outline.expandItem(Some(&current)) };
+            node = current.children().into_iter().find(|c| c.path().is_some_and(|p| path.starts_with(p)));
+        }
     }
 
     fn doc_at(&self, path: &Path) -> Option<Rc<Doc>> {
@@ -645,7 +797,13 @@ impl App {
         }
         self.update_title(doc);
         self.select_active();
-        ui.window.makeFirstResponder(Some(&doc.text));
+        self.focus(doc);
+    }
+
+    /// Gives the keyboard to the visible pane, so typing never edits hidden text.
+    fn focus(&self, doc: &Doc) {
+        let ui = self.ui();
+        ui.window.makeFirstResponder(Some(if doc.reading.get() { &ui.preview } else { &doc.text }));
     }
 
     fn update_title(&self, doc: &Doc) {
@@ -662,17 +820,25 @@ impl App {
 
     fn show_preview(&self, doc: &Doc) {
         let ui = self.ui();
-        let show = doc.preview.get();
-        if ui.preview_item.isCollapsed() == show {
-            ui.preview_item.setCollapsed(!show);
-            if show {
-                // Share the space evenly between the editor and the preview.
-                let split = ui.split.splitView();
-                split.layoutSubtreeIfNeeded();
-                let left = ui.editor.convertRect_toView(ui.editor.bounds(), Some(&split)).origin.x;
-                split.setPosition_ofDividerAtIndex(left + (split.bounds().size.width - left) / 2.0, 1);
+        let reading = doc.reading.get();
+        let show = reading || doc.preview.get();
+        let was_split = !ui.editor_item.isCollapsed() && !ui.preview_item.isCollapsed();
+        // Reveal before hiding, so that one of the two is always there.
+        for hide in [false, true] {
+            for (item, hidden) in [(&ui.editor_item, reading), (&ui.preview_item, !show)] {
+                if hidden == hide && item.isCollapsed() != hide {
+                    item.setCollapsed(hide);
+                }
             }
         }
+        let split = ui.split.splitView();
+        split.layoutSubtreeIfNeeded();
+        if show && !reading && !was_split {
+            // Share the space evenly between the editor and the preview.
+            let left = ui.editor.convertRect_toView(ui.editor.bounds(), Some(&split)).origin.x;
+            split.setPosition_ofDividerAtIndex(left + (split.bounds().size.width - left) / 2.0, 1);
+        }
+        self.update_preview_button(reading);
         self.render_preview(doc);
     }
 
@@ -691,7 +857,7 @@ impl App {
     }
 
     fn render_preview(&self, doc: &Doc) {
-        if !doc.preview.get() {
+        if !doc.preview.get() && !doc.reading.get() {
             return;
         }
         let view = &self.ui().preview;
@@ -701,7 +867,12 @@ impl App {
         let rendered =
             markdown::render(&doc.text.string().to_string(), path.as_deref().and_then(Path::parent), width);
         let Some(scroll) = view.enclosingScrollView() else { return };
-        let position = scroll.contentView().bounds().origin;
+        let mut position = scroll.contentView().bounds().origin;
+        // Resizing keeps the first line at the top but scrolls the margin above it away.
+        let top = -scroll.contentInsets().top;
+        if position.y <= top + view.textContainerInset().height {
+            position.y = top;
+        }
         // Swap the storage rather than copying into the old one, which takes quadratic
         // time. Then lay out as far as the visible part, so it can stay in place.
         unsafe {
@@ -836,14 +1007,20 @@ impl App {
     fn preview_button(&self, id: &NSString) -> Retained<NSToolbarItem> {
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(self.mtm()), id);
         item.setLabel(&NSString::from_str("Preview"));
-        item.setToolTip(Some(&NSString::from_str("Show or hide the Markdown preview")));
-        item.setImage(symbol("eye", "Toggle Preview").as_deref());
+        style_preview_button(&item, false);
         item.setBordered(true);
         unsafe {
             item.setTarget(Some(self));
-            item.setAction(Some(sel!(togglePreview:)));
+            item.setAction(Some(sel!(toggleReading:)));
         }
         item
+    }
+
+    fn update_preview_button(&self, reading: bool) {
+        let Some(toolbar) = self.ui().window.toolbar() else { return };
+        for item in toolbar.items().iter().filter(|i| i.itemIdentifier().to_string() == PREVIEW_ITEM) {
+            style_preview_button(&item, reading);
+        }
     }
 
     fn build_window(&self) {
@@ -862,7 +1039,11 @@ impl App {
             outline.setDelegate(Some(ProtocolObject::from_ref(self)));
             outline.setTarget(Some(self));
             outline.setAction(Some(sel!(sidebarClicked:)));
+            outline.registerForDraggedTypes(&NSArray::from_slice(&[NSPasteboardTypeFileURL]));
         }
+        outline.setDraggingSourceOperationMask_forLocal(NSDragOperation::Move | NSDragOperation::Generic, true);
+        // Other apps get a copy, so dragging out never removes the original.
+        outline.setDraggingSourceOperationMask_forLocal(NSDragOperation::Copy, false);
         let outline_scroll = NSScrollView::new(mtm);
         outline_scroll.setDocumentView(Some(&outline));
         outline_scroll.setHasVerticalScroller(true);
@@ -884,7 +1065,8 @@ impl App {
         editor_item.setMinimumThickness(260.0);
         let preview_item = NSSplitViewItem::splitViewItemWithViewController(&controller(&preview_scroll, mtm));
         preview_item.setMinimumThickness(260.0);
-        preview_item.setCanCollapse(true);
+        // Only the commands hide panes. A pane dragged shut would leave them out of step.
+        preview_item.setCanCollapse(false);
         preview_item.setCollapsed(true);
         for item in [&sidebar_item, &editor_item, &preview_item] {
             split.addSplitViewItem(item);
@@ -919,7 +1101,7 @@ impl App {
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
 
         let split_view = split.splitView();
-        let ui = Ui { window, split, outline, editor, preview_item, preview };
+        let ui = Ui { window, split, outline, editor, editor_item, preview_item, preview };
         assert!(self.ivars().ui.set(ui).is_ok(), "the window is built once");
         unsafe {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
@@ -995,7 +1177,8 @@ impl App {
             "View",
             &[
                 Some(("Toggle Sidebar", sel!(toggleSidebar:), "s", command | NSEventModifierFlags::Control)),
-                Some(("Toggle Preview", sel!(togglePreview:), "p", shift)),
+                Some(("Toggle Side Preview", sel!(togglePreview:), "p", shift)),
+                Some(("Toggle Full Preview", sel!(toggleReading:), "p", command | NSEventModifierFlags::Option)),
             ],
         );
         add(
@@ -1030,8 +1213,7 @@ fn text_pane(mtm: MainThreadMarker) -> (Retained<NSScrollView>, Retained<NSTextV
     scroll.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    // TextKit 1, because the preview's tables and blocks need it.
-    let text = NSTextView::textViewUsingTextLayoutManager(false, mtm);
+    let text = dragdrop::TextView::new(mtm).into_super();
     text.setMinSize(NSSize::ZERO);
     text.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
     text.setVerticallyResizable(true);
@@ -1070,6 +1252,13 @@ fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
         &NSString::from_str(name),
         Some(&NSString::from_str(description)),
     )
+}
+
+/// An eye to read the document, or a pencil to go back to editing it.
+fn style_preview_button(item: &NSToolbarItem, reading: bool) {
+    let (icon, tip) = if reading { ("pencil", "Back to editing") } else { ("eye", "Show the rendered document") };
+    item.setImage(symbol(icon, tip).as_deref());
+    item.setToolTip(Some(&NSString::from_str(tip)));
 }
 
 fn file_icon(path: &Path) -> &'static str {

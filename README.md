@@ -98,4 +98,8 @@ open -a SublimeMD examples examples/demo.md
 
 Run the tests with `cargo test`. [JOURNEY.md](JOURNEY.md) has the design decisions, the bugs found along the way and the lessons learned.
 
+## License
+
+[MIT](LICENSE). Use it, change it and share it, as long as you keep the copyright notice.
+
 Built with [objc2](https://github.com/madsmtm/objc2) and [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark). Their licenses are in [THIRD-PARTY-LICENSES.txt](assets/THIRD-PARTY-LICENSES.txt). Not affiliated with Sublime Text.

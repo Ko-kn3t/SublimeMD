@@ -13,7 +13,7 @@
 
 - **Files and folders.** Open files are listed at the top of the sidebar, with your folder tree below.
 - **Drag and drop.** Drop files or a folder on the window to open them. Drag items in the folder tree to move them.
-- **Live Markdown preview.** Headings, lists, task lists, tables, code blocks, quotes, links and local images, updated as you type. Click the eye to read the rendered document at full width, and the pencil to go back.
+- **Live Markdown preview.** Headings, lists, task lists, tables, code blocks, quotes, links and local images, updated as you type. Click the eye to read the rendered document at full width, and the pencil to go back. Markdown files you open next start in the mode you last chose.
 - **Looks like macOS.** Real system controls that follow your light or dark setting.
 - **Safe with untrusted Markdown.** HTML is shown as text and never run, remote images are not fetched, and only `http`, `https` and `mailto` links leave the app.
 - **Careful with your files.** Line endings, permissions and symlinks survive a save, and you are asked before anything is lost.

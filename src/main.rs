@@ -20,6 +20,8 @@ use sidebar::{Kind, Node};
 
 const PREVIEW_ITEM: &str = "preview";
 const PREVIEW_DELAY: f64 = 0.15;
+/// Setting: open Markdown files rendered, as the last one was left.
+const OPEN_RENDERED: &str = "openRendered";
 
 /// An open file, or a new one that has no path yet.
 pub struct Doc {
@@ -324,7 +326,11 @@ define_class!(
         fn on_toggle_preview(&self, _: Option<&AnyObject>) {
             if let Some(doc) = self.active() {
                 // From the full preview, this brings the editor back beside it.
-                doc.preview.set(doc.reading.replace(false) || !doc.preview.get());
+                let was_reading = doc.reading.get();
+                doc.preview.set(was_reading || !doc.preview.get());
+                if was_reading {
+                    self.set_reading(&doc, false);
+                }
                 self.show_preview(&doc);
                 self.focus(&doc);
             }
@@ -333,7 +339,7 @@ define_class!(
         #[unsafe(method(toggleReading:))]
         fn on_toggle_reading(&self, _: Option<&AnyObject>) {
             if let Some(doc) = self.active() {
-                doc.reading.set(!doc.reading.get());
+                self.set_reading(&doc, !doc.reading.get());
                 self.show_preview(&doc);
                 self.focus(&doc);
             }
@@ -522,7 +528,11 @@ impl App {
             self.warn(&format!("Couldn’t open “{}”.", file_name(&path)), &e.to_string());
             return;
         }
-        doc.preview.set(file::is_markdown(&path));
+        let markdown = file::is_markdown(&path);
+        doc.preview.set(markdown);
+        doc.reading.set(
+            markdown && NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(OPEN_RENDERED)),
+        );
         *doc.path.borrow_mut() = Some(path);
 
         // Take the place of an untouched new file. It is dropped after the reload.
@@ -1014,6 +1024,12 @@ impl App {
             item.setAction(Some(sel!(toggleReading:)));
         }
         item
+    }
+
+    /// Changes one document, and how Markdown files opened from now on will start.
+    fn set_reading(&self, doc: &Doc, reading: bool) {
+        doc.reading.set(reading);
+        NSUserDefaults::standardUserDefaults().setBool_forKey(reading, &NSString::from_str(OPEN_RENDERED));
     }
 
     fn update_preview_button(&self, reading: bool) {
